@@ -28,6 +28,20 @@ from utils.async_file_utils import (
 )
 
 
+def _is_authoritative_episode_source(source: Optional[str]) -> bool:
+    """A cached episode dateadded is only safe for a periodic/manual scan to
+    trust forever if it came from Sonarr's own confirmed import history.
+    Anything else (an aired-date fallback, an external API lookup, or a
+    webhook-time best guess) only ever stood in for Sonarr data that wasn't
+    reachable yet, and should be re-checked here instead of cached
+    permanently. _get_webhook_episode_date's webhook fast path deliberately
+    skips this check (its docstring: "Manual scans will validate below") —
+    this is that validation layer, for the two scan-time date-gathering
+    paths below.
+    """
+    return source == "sonarr:history.import"
+
+
 class TVProcessor:
 
     def __init__(self, db: ChronarrDatabase, nfo_manager, path_mapper: PathMapper, sonarr_client=None, registry=None):
@@ -237,9 +251,9 @@ class TVProcessor:
         
         for (season, episode) in disk_episodes:
             db_result = self.db.get_episode_date(imdb_id, season, episode, instance)
-            
-            if db_result and db_result.get('dateadded'):
-                # Found in database - use cached data
+
+            if db_result and db_result.get('dateadded') and _is_authoritative_episode_source(db_result.get('source')):
+                # Found in database, and it's a real Sonarr import date - use cached data
                 aired = db_result.get('aired')
                 dateadded = db_result.get('dateadded')
                 source = db_result.get('source', 'database_cache')
@@ -247,7 +261,11 @@ class TVProcessor:
                 db_cache_hits += 1
                 _log("DEBUG", f"Database cache hit for S{season:02d}E{episode:02d}: {dateadded}")
             else:
-                # Not in database or incomplete - needs NFO check
+                # Not in database, incomplete, or only has a weak fallback
+                # source (aired-date/external/webhook-time guess) - re-check
+                # against Sonarr instead of trusting it forever
+                if db_result and db_result.get('dateadded'):
+                    _log("DEBUG", f"S{season:02d}E{episode:02d}: cached source '{db_result.get('source')}' isn't from Sonarr's own import history, re-checking")
                 episodes_needing_nfo_check.append((season, episode))
         
         _log("INFO", f"TIER 1 - Database cache hits: {db_cache_hits}/{len(disk_episodes)} episodes. Need API lookup: {len(episodes_needing_nfo_check)}")
@@ -336,7 +354,7 @@ class TVProcessor:
         for (season, episode) in disk_episodes:
             db_result = self.db.get_episode_date(imdb_id, season, episode, instance)
 
-            if db_result and db_result.get('dateadded'):
+            if db_result and db_result.get('dateadded') and _is_authoritative_episode_source(db_result.get('source')):
                 aired = db_result.get('aired')
                 dateadded = db_result.get('dateadded')
                 source = db_result.get('source', 'database_cache')
@@ -344,6 +362,8 @@ class TVProcessor:
                 db_hits += 1
                 _log("DEBUG", f"S{season:02d}E{episode:02d}: Database has dateadded={dateadded}")
             else:
+                if db_result and db_result.get('dateadded'):
+                    _log("DEBUG", f"S{season:02d}E{episode:02d}: cached source '{db_result.get('source')}' isn't from Sonarr's own import history, re-checking")
                 episodes_needing_api_lookup.append((season, episode))
 
         _log("INFO", f"Database hits: {db_hits}/{len(disk_episodes)} episodes. Need API lookup: {len(episodes_needing_api_lookup)}")

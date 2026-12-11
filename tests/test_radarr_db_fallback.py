@@ -201,3 +201,33 @@ def test_get_connection_gives_up_after_max_attempts(monkeypatch):
 
     with pytest.raises(ConnectionError):
         client._get_connection()
+
+
+# ---------------------------------------------------------------------------
+# TV side: the same "don't cache a weak fallback source forever" bug existed
+# in TVProcessor's scan-time Tier 1 (the webhook fast path is intentionally
+# exempt — see _get_webhook_episode_date's docstring, which this is the
+# validation layer for).
+# ---------------------------------------------------------------------------
+
+from processors.tv_processor import _is_authoritative_episode_source
+
+
+def test_sonarr_history_import_is_authoritative():
+    assert _is_authoritative_episode_source("sonarr:history.import") is True
+
+
+@pytest.mark.parametrize("source", [
+    None,
+    "",
+    "sonarr:no_import_date",
+    "sonarr:aired_fallback",
+    "external",
+    "external_fallback",
+    "aired_fallback",
+    "aired_only_fallback",
+    "unknown",
+    "sonarr:webhook",
+])
+def test_weak_episode_sources_are_not_authoritative(source):
+    assert _is_authoritative_episode_source(source) is False
