@@ -5,7 +5,8 @@ Builds one client and one PathMapper per configured instance at startup.
 Processors and webhook handlers resolve the right client/mapper from here
 rather than each constructing their own from env vars.
 """
-from typing import Dict, Optional, Union
+import time
+from typing import Callable, Dict, Optional, TypeVar, Union
 
 from clients.radarr_client import RadarrClient
 from clients.radarr_db_client import RadarrDbClient
@@ -19,35 +20,72 @@ from core.path_mapper import PathMapper
 AnyRadarrClient = Union[RadarrClient, RadarrDbClient]
 AnySonarrClient = Union[SonarrClient, SonarrDbClient]
 
+T = TypeVar("T")
+
+# A direct DB connection failing at container startup is usually a boot-order
+# race (the DB host — often a separate container or host — wasn't reachable
+# yet), not a real misconfiguration. This registry builds each client exactly
+# once, so giving up after a single attempt means the instance is stuck on
+# the API fallback (non-functional for movie date lookups, see
+# clients/radarr_client.py) for the container's entire lifetime, until
+# someone notices and restarts it.
+_DB_CONNECT_ATTEMPTS = 5
+_DB_CONNECT_RETRY_DELAY_SECONDS = 3
+
+
+def _connect_db_with_retry(build_client: Callable[[], T], label: str) -> T:
+    """Call build_client(), retrying a few times with a short delay if it raises."""
+    last_err: Optional[Exception] = None
+    for attempt in range(1, _DB_CONNECT_ATTEMPTS + 1):
+        try:
+            return build_client()
+        except Exception as e:
+            last_err = e
+            if attempt < _DB_CONNECT_ATTEMPTS:
+                _log(
+                    "WARNING",
+                    f"{label} DB connection attempt {attempt}/{_DB_CONNECT_ATTEMPTS} failed: {e} "
+                    f"— retrying in {_DB_CONNECT_RETRY_DELAY_SECONDS}s",
+                )
+                time.sleep(_DB_CONNECT_RETRY_DELAY_SECONDS)
+    raise last_err
+
 
 def _build_radarr_client(instance: RadarrInstance) -> Optional[AnyRadarrClient]:
     """Return the best available client for a Radarr instance.
 
-    Tries DB client first (faster, no API rate limits). Falls back to API
-    client if no DB is configured or the connection fails.
+    Tries DB client first (faster, no API rate limits), retrying a few times
+    in case the DB host just isn't up yet. Falls back to API client if no DB
+    is configured or the connection still fails after retries.
     """
     if instance.db_type:
         try:
             if instance.db_type == "sqlite":
-                client = RadarrDbClient(
-                    db_type="sqlite",
-                    db_path=instance.db_path or None,
-                    instance_name=instance.name,
+                client = _connect_db_with_retry(
+                    lambda: RadarrDbClient(
+                        db_type="sqlite",
+                        db_path=instance.db_path or None,
+                        instance_name=instance.name,
+                    ),
+                    f"[{instance.name}] Radarr",
                 )
             else:
-                client = RadarrDbClient(
-                    db_type=instance.db_type,
-                    db_host=instance.db_host or None,
-                    db_port=instance.db_port,
-                    db_name=instance.db_name or None,
-                    db_user=instance.db_user or None,
-                    db_password=instance.db_password or None,
-                    instance_name=instance.name,
+                client = _connect_db_with_retry(
+                    lambda: RadarrDbClient(
+                        db_type=instance.db_type,
+                        db_host=instance.db_host or None,
+                        db_port=instance.db_port,
+                        db_name=instance.db_name or None,
+                        db_user=instance.db_user or None,
+                        db_password=instance.db_password or None,
+                        instance_name=instance.name,
+                    ),
+                    f"[{instance.name}] Radarr",
                 )
             _log("INFO", f"[{instance.name}] Using Radarr direct database access")
             return client
         except Exception as e:
-            _log("WARNING", f"[{instance.name}] Radarr DB connection failed, falling back to API: {e}")
+            _log("WARNING", f"[{instance.name}] Radarr DB connection failed after retries, falling back to API: {e}")
 
     if instance.url and instance.api_key:
         _log("INFO", f"[{instance.name}] Using Radarr API client")
@@ -66,25 +104,31 @@ def _build_sonarr_client(instance: SonarrInstance) -> Optional[AnySonarrClient]:
     if instance.db_type:
         try:
             if instance.db_type == "sqlite":
-                client = SonarrDbClient(
-                    db_type="sqlite",
-                    db_path=instance.db_path or None,
-                    instance_name=instance.name,
+                client = _connect_db_with_retry(
+                    lambda: SonarrDbClient(
+                        db_type="sqlite",
+                        db_path=instance.db_path or None,
+                        instance_name=instance.name,
+                    ),
+                    f"[{instance.name}] Sonarr",
                 )
             else:
-                client = SonarrDbClient(
-                    db_type=instance.db_type,
-                    db_host=instance.db_host or None,
-                    db_port=instance.db_port,
-                    db_name=instance.db_name or None,
-                    db_user=instance.db_user or None,
-                    db_password=instance.db_password or None,
-                    instance_name=instance.name,
+                client = _connect_db_with_retry(
+                    lambda: SonarrDbClient(
+                        db_type=instance.db_type,
+                        db_host=instance.db_host or None,
+                        db_port=instance.db_port,
+                        db_name=instance.db_name or None,
+                        db_user=instance.db_user or None,
+                        db_password=instance.db_password or None,
+                        instance_name=instance.name,
+                    ),
+                    f"[{instance.name}] Sonarr",
                 )
             _log("INFO", f"[{instance.name}] Using Sonarr direct database access")
             return client
         except Exception as e:
-            _log("WARNING", f"[{instance.name}] Sonarr DB connection failed, falling back to API: {e}")
+            _log("WARNING", f"[{instance.name}] Sonarr DB connection failed after retries, falling back to API: {e}")
 
     if instance.url and instance.api_key:
         _log("INFO", f"[{instance.name}] Using Sonarr API client")

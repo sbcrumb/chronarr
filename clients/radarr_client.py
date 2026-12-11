@@ -120,11 +120,12 @@ class RadarrClient:
         return None
 
     def movie_by_imdb(self, imdb_id: str) -> Optional[Dict[str, Any]]:
-        """Find movie by IMDb ID - DATABASE ONLY mode"""
+        """Find movie by IMDb ID. Prefers direct DB access; falls back to the
+        real Radarr API if the DB client is unavailable or errors, instead of
+        giving up and letting callers fall through to a TMDB release date."""
         imdb_id = imdb_id if imdb_id.startswith("tt") else f"tt{imdb_id}"
         self._log("DEBUG", f"Looking up movie by IMDb ID: {imdb_id}")
-        
-        # Database required - no API fallback
+
         if self.db_client:
             try:
                 movie = self.db_client.get_movie_by_imdb(imdb_id)
@@ -135,11 +136,25 @@ class RadarrClient:
                     self._log("WARNING", f"Movie not found in database for IMDb ID: {imdb_id}")
                     return None
             except Exception as e:
-                self._log("ERROR", f"Database lookup failed: {e}")
-                return None
-        
-        # No database client available
-        self._log("ERROR", "Database client required for movie lookup - API mode disabled")
+                self._log("ERROR", f"Database lookup failed: {e}, falling back to Radarr API")
+
+        return self._api_movie_by_imdb(imdb_id)
+
+    def _api_movie_by_imdb(self, imdb_id: str) -> Optional[Dict[str, Any]]:
+        """Find a movie by IMDb ID via Radarr's real REST API. Radarr has no
+        server-side imdbId filter on /api/v3/movie, so this fetches the full
+        library list and matches client-side."""
+        movies = self._get("/api/v3/movie")
+        if not isinstance(movies, list):
+            self._log("ERROR", f"Radarr API movie list lookup failed for IMDb ID: {imdb_id}")
+            return None
+
+        for movie in movies:
+            if (movie.get("imdbId") or "") == imdb_id:
+                self._log("INFO", f"✅ Found via API: {movie.get('title')} (ID: {movie.get('id')})")
+                return movie
+
+        self._log("WARNING", f"Movie not found via API for IMDb ID: {imdb_id}")
         return None
 
     def _analyze_event_for_import(self, event: Dict[str, Any], movie_info: Dict[str, Any] = None) -> Tuple[bool, str, Optional[str]]:
@@ -450,12 +465,14 @@ class RadarrClient:
 
     def get_movie_import_date(self, movie_id: int, fallback_to_file_date: bool = True) -> Tuple[Optional[str], str]:
         """
-        Get the best import date for a movie - DATABASE ONLY mode.
-        
+        Get the best import date for a movie. Prefers direct DB access;
+        falls back to Radarr's real history API if the DB client is
+        unavailable or errors, instead of giving up and letting callers
+        fall through to a TMDB release date.
+
         Returns:
             (date_iso, source_description)
         """
-        # Database required - no API fallback
         if self.db_client:
             try:
                 date_iso, source = self.db_client.get_movie_import_date_optimized(movie_id, fallback_to_file_date)
@@ -465,12 +482,14 @@ class RadarrClient:
                     self._log("WARNING", f"No import date found in database for movie_id {movie_id}")
                     return None, "radarr:db.no_date_found"
             except Exception as e:
-                self._log("ERROR", f"Database import date query failed: {e}")
-                return None, "radarr:db.error"
-        
-        # No database client available
-        self._log("ERROR", "Database client required for import date detection - API mode disabled")
-        return None, "radarr:db.not_configured"
+                self._log("ERROR", f"Database import date query failed: {e}, falling back to Radarr API")
+
+        api_date = self.earliest_import_event_optimized(movie_id)
+        if api_date:
+            return api_date, "radarr:api.history"
+
+        self._log("WARNING", f"No import date found via Radarr API for movie_id {movie_id}")
+        return None, "radarr:api.no_date_found"
 
     def _get_earliest_import_date(self, movie_id: int, movie_info: Dict) -> Optional[str]:
         """Get the earliest import date from Radarr history."""

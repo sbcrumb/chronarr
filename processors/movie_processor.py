@@ -63,6 +63,18 @@ def convert_utc_to_local(utc_iso_string: str) -> str:
         return utc_iso_string
 
 
+def _is_authoritative_source(source: Optional[str]) -> bool:
+    """A cached dateadded is only safe to trust forever (Tier 1) if it came
+    from Radarr's own import/grab history or file dateAdded — anything else
+    (a TMDB release date, file mtime, webhook timestamp) was only ever a
+    fallback for when Radarr's real data wasn't reachable, and should be
+    re-checked once Radarr is reachable again rather than cached permanently.
+    """
+    if not source:
+        return False
+    return source.startswith("radarr:db.") or source.startswith("radarr:api.")
+
+
 class MovieProcessor:
 
     def __init__(self, db: ChronarrDatabase, nfo_manager, path_mapper: PathMapper, radarr_client=None, registry=None):
@@ -220,22 +232,35 @@ class MovieProcessor:
         else:
             _log("INFO", f"[{instance}] 🔍 TIER 1 DEBUG - {imdb_id}: No database record found")
         
-        # If we have complete data in database, use it and skip all other checks
-        if existing and existing.get("dateadded") and existing.get("source") != "no_valid_date_source":
+        # If we have complete data in database AND it came from Radarr's own
+        # import history/DB, trust it and skip all other checks. A cached
+        # date from a weaker fallback (TMDB release date, file mtime, webhook
+        # timestamp) only ever stood in for Radarr data that wasn't reachable
+        # at the time — re-check it below instead of caching it forever, so a
+        # Radarr DB outage self-heals on the next scan instead of needing a
+        # manual delete once connectivity comes back.
+        if (
+            existing
+            and existing.get("dateadded")
+            and existing.get("source") != "no_valid_date_source"
+            and _is_authoritative_source(existing.get("source"))
+        ):
             _log("INFO", f"[{instance}] ✅ TIER 1 - Using complete database data for {imdb_id}: {existing['dateadded']} (source: {existing['source']})")
             dateadded, source, released = existing["dateadded"], existing["source"], existing.get("released")
-            
+
             # Convert datetime objects to strings for NFO manager
             if hasattr(dateadded, 'isoformat'):
                 dateadded = dateadded.isoformat()
             if released and hasattr(released, 'isoformat'):
                 released = released.isoformat()
-            
+
             # NFO file operations removed - database is now the single source of truth
             # (Phase 1: Remove NFO file write operations)
-            
+
             _log("INFO", f"[{instance}] Completed processing movie: {movie_path.name} (source: {source}) [database-cached]")
             return "processed"
+        elif existing and existing.get("dateadded") and existing.get("source") != "no_valid_date_source":
+            _log("INFO", f"[{instance}] 🔁 TIER 1 RE-VALIDATE - {imdb_id}: cached source '{existing.get('source')}' isn't from Radarr's own history, re-checking against Radarr now")
         else:
             _log("INFO", f"[{instance}] 🔍 TIER 1 SKIP - {imdb_id}: Database incomplete, proceeding to Tier 2")
         
