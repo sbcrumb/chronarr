@@ -10,6 +10,7 @@ import time
 import pytest
 
 from clients.radarr_client import RadarrClient
+from clients.radarr_db_client import RadarrDbClient
 from core.instance_registry import _connect_db_with_retry, _DB_CONNECT_ATTEMPTS
 from processors.movie_processor import _is_authoritative_source
 
@@ -160,3 +161,43 @@ def test_connect_db_with_retry_gives_up_after_max_attempts(monkeypatch):
         _connect_db_with_retry(always_fails, "[radarr] Radarr")
 
     assert attempts["count"] == _DB_CONNECT_ATTEMPTS
+
+
+# ---------------------------------------------------------------------------
+# RadarrDbClient._get_connection per-call retry (a *live* DB blip, not just a
+# startup race — e.g. a network switch rebooting mid-run)
+# ---------------------------------------------------------------------------
+
+def _bare_db_client():
+    """A RadarrDbClient with __init__ (and its connection test) skipped."""
+    client = object.__new__(RadarrDbClient)
+    client.db_type = "postgresql"
+    client.instance_name = "radarr"
+    return client
+
+
+def test_get_connection_retries_transient_failure_then_succeeds(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    client = _bare_db_client()
+    attempts = {"count": 0}
+
+    def flaky_connect():
+        attempts["count"] += 1
+        if attempts["count"] < 2:
+            raise ConnectionError("network unreachable")
+        return "a real connection"
+
+    monkeypatch.setattr(client, "_connect", flaky_connect)
+
+    assert client._get_connection() == "a real connection"
+    assert attempts["count"] == 2
+
+
+def test_get_connection_gives_up_after_max_attempts(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    client = _bare_db_client()
+
+    monkeypatch.setattr(client, "_connect", lambda: (_ for _ in ()).throw(ConnectionError("still down")))
+
+    with pytest.raises(ConnectionError):
+        client._get_connection()

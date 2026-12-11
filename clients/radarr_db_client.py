@@ -6,6 +6,7 @@ Provides high-performance access to Radarr's SQLite/PostgreSQL database
 
 import os
 import sqlite3
+import time
 import psycopg2
 import psycopg2.extras
 from datetime import datetime, timezone
@@ -14,6 +15,14 @@ from typing import Dict, Any, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 from core.logging import _log as _log_raw
+
+# Every query method opens its own connection through _get_connection() — a
+# single transient failure there (e.g. a network switch mid-reboot) would
+# otherwise make that one call return no data instead of a real date,
+# without even a brief retry to ride out something that typically clears in
+# well under a second.
+_QUERY_CONNECT_ATTEMPTS = 3
+_QUERY_CONNECT_RETRY_DELAY_SECONDS = 1
 
 
 class RadarrDbClient:
@@ -118,7 +127,26 @@ class RadarrDbClient:
             raise
     
     def _get_connection(self) -> Union[sqlite3.Connection, psycopg2.extensions.connection]:
-        """Get database connection"""
+        """Get a database connection, retrying briefly on a transient failure
+        (e.g. a network blip to a Postgres host) instead of failing the
+        caller's query outright on the first attempt."""
+        last_err: Optional[Exception] = None
+        for attempt in range(1, _QUERY_CONNECT_ATTEMPTS + 1):
+            try:
+                return self._connect()
+            except Exception as e:
+                last_err = e
+                if attempt < _QUERY_CONNECT_ATTEMPTS:
+                    self._log(
+                        "WARNING",
+                        f"DB connect attempt {attempt}/{_QUERY_CONNECT_ATTEMPTS} failed: {e} "
+                        f"— retrying in {_QUERY_CONNECT_RETRY_DELAY_SECONDS}s",
+                    )
+                    time.sleep(_QUERY_CONNECT_RETRY_DELAY_SECONDS)
+        raise last_err
+
+    def _connect(self) -> Union[sqlite3.Connection, psycopg2.extensions.connection]:
+        """Open a single database connection attempt."""
         if self.db_type == "sqlite":
             # sqlite3.connect() silently creates an empty file at db_path if it
             # doesn't exist — a missing/wrong volume mount would otherwise look
@@ -141,7 +169,7 @@ class RadarrDbClient:
             return conn
         else:
             raise ValueError(f"Unsupported database type: {self.db_type}")
-    
+
     def get_movie_by_imdb(self, imdb_id: str) -> Optional[Dict[str, Any]]:
         """
         Find movie by IMDb ID using database query
