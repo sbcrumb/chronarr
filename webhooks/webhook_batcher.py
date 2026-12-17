@@ -243,12 +243,9 @@ class WebhookBatcher:
         
         # Shutdown the thread pool executor
         try:
-            # Use timeout parameter only if supported (Python 3.9+)
-            import sys
-            if sys.version_info >= (3, 9):
-                self.executor.shutdown(wait=True, timeout=10)  # Wait up to 10 seconds
-            else:
-                self.executor.shutdown(wait=True)  # No timeout for older Python versions
+            # ThreadPoolExecutor.shutdown() takes no timeout; the stop grace
+            # period of the container bounds how long this can wait.
+            self.executor.shutdown(wait=True)
             _log("INFO", "Thread pool executor shut down successfully")
         except Exception as e:
             _log("WARNING", f"Error shutting down thread pool: {e}")
