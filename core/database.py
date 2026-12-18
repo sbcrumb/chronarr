@@ -13,6 +13,24 @@ from contextlib import contextmanager
 import psycopg2
 import psycopg2.extras
 
+def _as_utc_naive(value) -> Optional[datetime]:
+    """A stored dateadded as a naive UTC datetime, whether the driver gave a
+    datetime or a string (sqlite in tests, older rows), or None."""
+    if value is None or value == '':
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        try:
+            dt = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        except ValueError:
+            return None
+    if dt.tzinfo is not None:
+        from datetime import timezone
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 class ChronarrDatabase:
     """PostgreSQL database manager for Chronarr media tracking and processing history"""
     
@@ -677,10 +695,19 @@ class ChronarrDatabase:
             old_data = dict(old_record)
 
             cursor.execute("SELECT * FROM movies WHERE imdb_id = %s AND instance = %s", (imdb_id, new_instance))
-            if cursor.fetchone():
-                # Destination already has a row (e.g. moved by hand before this
-                # existed) — keep what it already has rather than overwrite it,
-                # and just drop the now-stale source row.
+            dest = cursor.fetchone()
+            if dest:
+                # Destination already has a row (e.g. its own import got there
+                # first, or it was moved by hand before this existed) — keep
+                # its row, but the older added date wins: a move must never
+                # make a title look newly added. Then drop the source row.
+                old_date = _as_utc_naive(old_data.get('dateadded'))
+                dest_date = _as_utc_naive(dict(dest).get('dateadded'))
+                if old_date is not None and (dest_date is None or old_date < dest_date):
+                    cursor.execute("""
+                        UPDATE movies SET dateadded = %s, source = %s, last_updated = %s
+                        WHERE imdb_id = %s AND instance = %s
+                    """, (old_data.get('dateadded'), old_data.get('source'), datetime.utcnow(), imdb_id, new_instance))
                 cursor.execute("DELETE FROM movies WHERE imdb_id = %s AND instance = %s", (imdb_id, old_instance))
                 return True
 
@@ -745,12 +772,25 @@ class ChronarrDatabase:
 
             for season, episode in episodes:
                 cursor.execute("""
-                    SELECT 1 FROM episodes WHERE imdb_id = %s AND instance = %s AND season = %s AND episode = %s
+                    SELECT dateadded FROM episodes WHERE imdb_id = %s AND instance = %s AND season = %s AND episode = %s
                 """, (imdb_id, new_instance, season, episode))
-                if cursor.fetchone():
-                    # Same collision reasoning as migrate_series_imdb_id: the
-                    # destination already won for this episode, so the source
-                    # row just gets dropped rather than violating the PK.
+                dest_ep = cursor.fetchone()
+                if dest_ep:
+                    # The destination already has this episode (its own import
+                    # got there first): keep its row, but the older added date
+                    # wins, then drop the source row rather than violating the PK.
+                    cursor.execute("""
+                        SELECT dateadded, source FROM episodes WHERE imdb_id = %s AND instance = %s AND season = %s AND episode = %s
+                    """, (imdb_id, old_instance, season, episode))
+                    src_ep = cursor.fetchone()
+                    old_date = _as_utc_naive(src_ep.get('dateadded')) if src_ep else None
+                    dest_date = _as_utc_naive(dest_ep.get('dateadded'))
+                    if old_date is not None and (dest_date is None or old_date < dest_date):
+                        cursor.execute("""
+                            UPDATE episodes SET dateadded = %s, source = %s, last_updated = %s
+                            WHERE imdb_id = %s AND instance = %s AND season = %s AND episode = %s
+                        """, (src_ep.get('dateadded'), src_ep.get('source'), datetime.utcnow(),
+                              imdb_id, new_instance, season, episode))
                     cursor.execute("""
                         DELETE FROM episodes WHERE imdb_id = %s AND instance = %s AND season = %s AND episode = %s
                     """, (imdb_id, old_instance, season, episode))
@@ -851,6 +891,104 @@ class ChronarrDatabase:
             cursor.execute("DELETE FROM episodes WHERE imdb_id = %s AND instance = %s", (imdb_id, source_instance))
             cursor.execute("DELETE FROM series WHERE imdb_id = %s AND instance = %s", (imdb_id, source_instance))
             return updated
+
+    def get_dates_for_instance(self, media_type: str, imdb_ids: List[str], instance: str) -> Dict[str, Any]:
+        """Dates tracked for a title on one instance, looked up under each of
+        imdb_ids (a title's folder can carry a different IMDb id than its
+        arr reports, and older rows may be filed under either). When more
+        than one id has a row, the oldest date wins. Read-only, and unlike
+        the plugin lookups a miss is not recorded as an unresolved lookup.
+        Returns {"dateadded": movie date or None, "episodes": {(s, e): date}}.
+        """
+        result: Dict[str, Any] = {"dateadded": None, "episodes": {}}
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            for imdb_id in imdb_ids:
+                if media_type == "movie":
+                    cursor.execute("SELECT dateadded FROM movies WHERE imdb_id = %s AND instance = %s",
+                                    (imdb_id, instance))
+                    row = cursor.fetchone()
+                    date = _as_utc_naive(row.get('dateadded')) if row else None
+                    if date and (result["dateadded"] is None or date < result["dateadded"]):
+                        result["dateadded"] = date
+                else:
+                    cursor.execute("SELECT season, episode, dateadded FROM episodes WHERE imdb_id = %s AND instance = %s",
+                                    (imdb_id, instance))
+                    for row in cursor.fetchall():
+                        date = _as_utc_naive(row.get('dateadded'))
+                        key = (row['season'], row['episode'])
+                        if date and (key not in result["episodes"] or date < result["episodes"][key]):
+                            result["episodes"][key] = date
+        return result
+
+    def carry_dates(self, media_type: str, imdb_id: str, instance: str,
+                    dateadded: Optional[datetime] = None,
+                    episodes: Optional[List[tuple]] = None,
+                    path: Optional[str] = None) -> Dict[str, int]:
+        """Give a title on an instance the dates it had before a move: for the
+        movie, or for each (season, episode, date), the older of the given
+        date and the one already there wins. A missing row is created with
+        the given date, so the instance's own import (which keeps an existing
+        date) can't later give it a fresh one. Returns counts of rows
+        updated, created and kept as they were.
+        """
+        counts = {"updated": 0, "created": 0, "kept": 0}
+        now = datetime.utcnow()
+        source = "carried:move"
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            if media_type == "movie":
+                if dateadded is None:
+                    return counts
+                cursor.execute("SELECT dateadded FROM movies WHERE imdb_id = %s AND instance = %s", (imdb_id, instance))
+                row = cursor.fetchone()
+                if row is None:
+                    cursor.execute("""
+                        INSERT INTO movies (imdb_id, instance, path, dateadded, source, last_updated, has_video_file)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """, (imdb_id, instance, path or '', dateadded, source, now, False))
+                    counts["created"] += 1
+                else:
+                    have = _as_utc_naive(row.get('dateadded'))
+                    if have is not None and have <= dateadded:
+                        counts["kept"] += 1
+                    else:
+                        cursor.execute("""
+                            UPDATE movies SET dateadded = %s, source = %s, last_updated = %s
+                            WHERE imdb_id = %s AND instance = %s
+                        """, (dateadded, source, now, imdb_id, instance))
+                        counts["updated"] += 1
+                return counts
+
+            if not episodes:
+                return counts
+            cursor.execute("SELECT 1 FROM series WHERE imdb_id = %s AND instance = %s", (imdb_id, instance))
+            if not cursor.fetchone():
+                cursor.execute("""
+                    INSERT INTO series (imdb_id, instance, path, last_updated) VALUES (%s, %s, %s, %s)
+                """, (imdb_id, instance, path or '', now))
+            for season, episode, date in episodes:
+                cursor.execute("""
+                    SELECT dateadded FROM episodes WHERE imdb_id = %s AND instance = %s AND season = %s AND episode = %s
+                """, (imdb_id, instance, season, episode))
+                row = cursor.fetchone()
+                if row is None:
+                    cursor.execute("""
+                        INSERT INTO episodes (imdb_id, instance, season, episode, dateadded, source, last_updated, has_video_file)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """, (imdb_id, instance, season, episode, date, source, now, False))
+                    counts["created"] += 1
+                    continue
+                have = _as_utc_naive(row.get('dateadded'))
+                if have is not None and have <= date:
+                    counts["kept"] += 1
+                    continue
+                cursor.execute("""
+                    UPDATE episodes SET dateadded = %s, source = %s, last_updated = %s
+                    WHERE imdb_id = %s AND instance = %s AND season = %s AND episode = %s
+                """, (date, source, now, imdb_id, instance, season, episode))
+                counts["updated"] += 1
+        return counts
 
     def find_duplicate_movies(self) -> List[Dict[str, Any]]:
         """Movies tracked under the same imdb_id on more than one instance —

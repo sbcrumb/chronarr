@@ -24,7 +24,8 @@ from api.models import (
     MovieUpdateRequest, EpisodeUpdateRequest, BulkUpdateRequest, OrphanedCleanupRequest,
     CreateScheduledCleanupRequest, UpdateScheduledCleanupRequest, ScheduledCleanupResponse, CleanupExecutionResponse,
     WizardConnectionTestRequest, WizardSaveInstanceRequest, WizardEnvRestoreRequest, WizardDeleteInstanceRequest,
-    IntegrationKeyRequest, InstanceMigrationRequest, DuplicateResolveRequest
+    IntegrationKeyRequest, InstanceMigrationRequest, DuplicateResolveRequest,
+    DateQueryRequest, DateCarryRequest
 )
 # Import logging utility
 from utils.logging import _log
@@ -1699,6 +1700,68 @@ async def instance_migration(payload: InstanceMigrationRequest, dependencies: di
     if not moved:
         return {"moved": False, "reason": f"no {media_type} tracked for {payload.imdb_id} on instance {payload.from_instance}"}
     return {"moved": True}
+
+
+def _media_type(value: str) -> str:
+    media_type = (value or "").strip().lower()
+    if media_type not in ("movie", "series"):
+        raise HTTPException(status_code=400, detail="media_type must be 'movie' or 'series'")
+    return media_type
+
+
+def _parse_carried_date(value: str, what: str) -> datetime:
+    from core.database import _as_utc_naive
+    parsed = _as_utc_naive(value)
+    if parsed is None:
+        raise HTTPException(status_code=400, detail=f"unreadable dateadded for {what}: {value!r}")
+    return parsed
+
+
+async def query_dates(payload: DateQueryRequest, dependencies: dict):
+    """The dates tracked for a title on one instance, under any of the given
+    IMDb ids (oldest wins). Doorman reads this from the instance a title is
+    leaving, before the move, to carry the dates to the new one."""
+    db = dependencies["db"]
+    media_type = _media_type(payload.media_type)
+    ids = [i.strip() for i in payload.imdb_ids if i and i.strip()]
+    if not payload.instance or not ids:
+        raise HTTPException(status_code=400, detail="instance and imdb_ids are required")
+    found = db.get_dates_for_instance(media_type, ids, payload.instance)
+    if media_type == "movie":
+        date = found["dateadded"]
+        return {"dateadded": date.isoformat() if date else None}
+    return {"episodes": [
+        {"season": s, "episode": e, "dateadded": d.isoformat()}
+        for (s, e), d in sorted(found["episodes"].items())
+    ]}
+
+
+async def carry_dates(payload: DateCarryRequest, dependencies: dict):
+    """Give a title on its new instance the dates it had before a move; the
+    older date always wins, so this is safe to send more than once."""
+    db = dependencies["db"]
+    media_type = _media_type(payload.media_type)
+    if not payload.imdb_id or not payload.instance:
+        raise HTTPException(status_code=400, detail="imdb_id and instance are required")
+    try:
+        if media_type == "movie":
+            if not payload.dateadded:
+                raise HTTPException(status_code=400, detail="dateadded is required for a movie")
+            counts = db.carry_dates("movie", payload.imdb_id, payload.instance,
+                                    dateadded=_parse_carried_date(payload.dateadded, payload.imdb_id),
+                                    path=payload.path)
+        else:
+            episodes = [(e.season, e.episode, _parse_carried_date(e.dateadded, f"S{e.season:02d}E{e.episode:02d}"))
+                        for e in (payload.episodes or [])]
+            counts = db.carry_dates("series", payload.imdb_id, payload.instance, episodes=episodes, path=payload.path)
+    except HTTPException:
+        raise
+    except Exception as e:
+        _log("ERROR", f"date carry failed for {payload.imdb_id} on {payload.instance}: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+    _log("INFO", f"Dates carried for {payload.imdb_id} on {payload.instance}: "
+                 f"{counts['updated']} updated, {counts['created']} created, {counts['kept']} already older")
+    return counts
 
 
 async def resolve_duplicate_instance(payload: DuplicateResolveRequest, dependencies: dict):
@@ -3614,6 +3677,16 @@ def register_routes(app, dependencies: dict):
     async def _instance_migration(payload: InstanceMigrationRequest, request: Request):
         _require_integration_key(request)
         return await instance_migration(payload, dependencies)
+
+    @app.post("/api/dates/query")
+    async def _query_dates(payload: DateQueryRequest, request: Request):
+        _require_integration_key(request)
+        return await query_dates(payload, dependencies)
+
+    @app.post("/api/dates/carry")
+    async def _carry_dates(payload: DateCarryRequest, request: Request):
+        _require_integration_key(request)
+        return await carry_dates(payload, dependencies)
 
     @app.get("/api/duplicates")
     async def _list_duplicate_instances(media_type: str = "movie"):

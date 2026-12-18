@@ -32,10 +32,10 @@ def test_migrate_movie_instance_no_source_returns_false(db):
     assert db.migrate_movie_instance("tt9999999", "radarr", "radarr_strm") is False
 
 
-def test_migrate_movie_instance_destination_collision_keeps_destination(db):
-    # The manual "I already moved this by hand before this existed" case:
-    # both instances already have a row. The destination's own (presumably
-    # more current) data wins; the stale source just gets dropped.
+def test_migrate_movie_instance_destination_collision_keeps_the_older_date(db):
+    # Both instances already have a row (the destination's own import got
+    # there first, or it was moved by hand). The destination's row stays,
+    # but the older added date wins: a move never makes a title look new.
     db.upsert_movie_dates("tt1000001", released="2020-01-01", dateadded="2021-01-01T00:00:00",
                           source="radarr", title="Stale", year=2020, instance="radarr")
     db.upsert_movie_dates("tt1000001", released="2020-01-01", dateadded="2022-03-03T00:00:00",
@@ -50,7 +50,8 @@ def test_migrate_movie_instance_destination_collision_keeps_destination(db):
 
         cursor.execute("SELECT * FROM movies WHERE imdb_id = %s AND instance = %s", ("tt1000001", "radarr_strm"))
         row = cursor.fetchone()
-        assert row["dateadded"] == "2022-03-03T00:00:00"  # destination's own data untouched
+        assert row["dateadded"] == "2021-01-01T00:00:00"  # the older (source) date won
+        assert row["title"] == "Current"  # the rest of the destination's row is kept
 
 
 def test_migrate_movie_instance_new_path_override(db):
@@ -124,7 +125,7 @@ def test_migrate_series_instance_whole_series_handles_per_episode_collision(db):
             SELECT dateadded FROM episodes
             WHERE imdb_id = %s AND instance = %s AND season = 1 AND episode = 1
         """, ("tt2000001", "sonarr_strm"))
-        assert cursor.fetchone()["dateadded"] == "2099-12-31T00:00:00"  # destination's own row untouched
+        assert cursor.fetchone()["dateadded"] == "2021-01-01T00:00:00"  # the older (source) date won
 
         cursor.execute("""
             SELECT 1 FROM episodes WHERE imdb_id = %s AND instance = %s AND season = 1 AND episode = 2
@@ -178,7 +179,7 @@ def test_migrate_series_instance_last_episode_leaving_drops_source_series_row(db
         assert cursor.fetchone() is None  # nothing left under it — the row is a phantom now
 
 
-def test_migrate_series_instance_episode_collision_keeps_destinations_row(db):
+def test_migrate_series_instance_episode_collision_keeps_the_older_date(db):
     db.upsert_series("tt2000004", path="/mnt/nas/Show", instance="sonarr")
     db.upsert_episode_date("tt2000004", 1, 1, aired="2020-01-01", dateadded="2021-01-01T00:00:00",
                            source="sonarr", instance="sonarr")
@@ -193,7 +194,7 @@ def test_migrate_series_instance_episode_collision_keeps_destinations_row(db):
         cursor.execute("""
             SELECT dateadded FROM episodes WHERE imdb_id = %s AND instance = %s AND season = 1 AND episode = 1
         """, ("tt2000004", "sonarr_strm"))
-        assert cursor.fetchone()["dateadded"] == "2099-01-01T00:00:00"  # untouched, not overwritten
+        assert cursor.fetchone()["dateadded"] == "2021-01-01T00:00:00"  # the older (source) date won
 
         cursor.execute("SELECT * FROM episodes WHERE imdb_id = %s AND instance = %s", ("tt2000004", "sonarr"))
         assert cursor.fetchall() == []  # the colliding source row was dropped, not left orphaned
@@ -282,3 +283,21 @@ def test_adopt_dates_series_backfills_only_older_dates(db):
 def test_adopt_dates_series_missing_either_side_returns_none(db):
     db.upsert_series("tt6000001", path="/mnt/strm/Show", instance="sonarr_strm")
     assert db.adopt_dates_series("tt6000001", keep_instance="sonarr_strm", source_instance="sonarr") is None
+
+
+def test_episode_collision_keeps_the_destination_date_when_it_is_older(db):
+    db.upsert_series("tt2000006", path="/mnt/nas/Show", instance="sonarr")
+    db.upsert_episode_date("tt2000006", 1, 1, aired="2020-01-01", dateadded="2024-01-01T00:00:00",
+                           source="sonarr", instance="sonarr")
+    db.upsert_series("tt2000006", path="/mnt/strm/Show", instance="sonarr_strm")
+    db.upsert_episode_date("tt2000006", 1, 1, aired="2020-01-01", dateadded="2022-01-01T00:00:00",
+                           source="sonarr", instance="sonarr_strm")
+
+    db.migrate_series_instance("tt2000006", "sonarr", "sonarr_strm", episodes=[(1, 1)])
+
+    with db.get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT dateadded FROM episodes WHERE imdb_id = %s AND instance = %s AND season = 1 AND episode = 1
+        """, ("tt2000006", "sonarr_strm"))
+        assert cursor.fetchone()["dateadded"] == "2022-01-01T00:00:00"
