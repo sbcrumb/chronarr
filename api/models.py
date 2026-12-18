@@ -358,6 +358,32 @@ class InstanceMigrationRequest(BaseModel):
     episodes: Optional[List[List[int]]] = None
 
 
+class DateQueryRequest(BaseModel):
+    """Doorman's read before a move: the dates tracked for a title on one
+    instance, under each of imdb_ids (the arr's id and the one in the
+    folder name can differ). Not recorded as an unresolved lookup on a miss."""
+    media_type: str  # "movie" or "series"
+    instance: str
+    imdb_ids: List[str]
+
+
+class CarriedEpisodeDate(BaseModel):
+    season: int
+    episode: int
+    dateadded: str
+
+
+class DateCarryRequest(BaseModel):
+    """Doorman's write after a move: the oldest known dates for a title,
+    for its new instance. The older of these and what's already there wins."""
+    media_type: str  # "movie" or "series"
+    imdb_id: str
+    instance: str
+    dateadded: Optional[str] = None  # movie
+    episodes: Optional[List[CarriedEpisodeDate]] = None  # series
+    path: Optional[str] = None
+
+
 class DuplicateResolveRequest(BaseModel):
     """Settings page's duplicate-titles report: collapse one listed
     duplicate. keep_instance is where the title's real content actually
